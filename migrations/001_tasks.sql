@@ -106,18 +106,19 @@ CREATE INDEX IF NOT EXISTS indexing_tool_calls_task_id ON tool_calls(task_id, st
 CREATE TABLE IF NOT EXISTS task_steps_history (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     task_id UUID NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    step INT NOT NULL,
+    step_indx INT NOT NULL,
     type VARCHAR(50) NOT NULL,
-    content TEXT NOT NULL,
+    step_output TEXT NOT NULL,
     metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-    is_snapshot BOOLEAN NOT NULL DEFAULT FALSE,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    is_resume_point BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (task_id, step_indx)
 );
 
-ALTER TABLE task_steps_history ADD COLUMN IF NOT EXISTS is_snapshot BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE task_steps_history ADD COLUMN IF NOT EXISTS is_resume_point BOOLEAN NOT NULL DEFAULT FALSE;
 
-CREATE INDEX IF NOT EXISTS indexing_task_steps_history_table ON task_steps_history(task_id, step ASC);
-CREATE INDEX IF NOT EXISTS indexing_task_snapshot ON task_steps_history(task_id, step DESC) WHERE is_snapshot = TRUE;
+CREATE INDEX IF NOT EXISTS indexing_task_steps_history_table ON task_steps_history(task_id, step_indx ASC);
+CREATE INDEX IF NOT EXISTS indexing_task_snapshot ON task_steps_history(task_id, step_indx DESC) WHERE is_resume_point = TRUE;
 
 -- State transition rules: new our state would only update if it follow some sort of rules otherwise exceptions happen. 
 CREATE OR REPLACE FUNCTION update_states_check()
@@ -131,7 +132,7 @@ BEGIN
 
     -- 2. Allowing valid state transitions and refresh updated_at
     IF (OLD.status = 'created' AND NEW.status = 'queued') OR
-       (OLD.status = 'queued' AND NEW.status = 'running') OR
+       (OLD.status = 'queued' AND NEW.status IN ('running', 'failed')) OR
        (OLD.status = 'running' AND NEW.status IN ('waiting_for_user', 'completed', 'failed')) OR
        (OLD.status = 'waiting_for_user' AND NEW.status IN ('running', 'completed', 'failed')) THEN
         NEW.updated_at = NOW();

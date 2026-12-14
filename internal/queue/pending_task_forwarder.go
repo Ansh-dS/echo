@@ -14,14 +14,14 @@ import (
 // using LISTEN/NOTIFY with a SKIP LOCKED fallback poll.
 type PendingTaskForwarder struct {
 	databaseURL  string
-	taskStore    *store.TaskStore
-	taskQueue    *TaskQueue
+	taskStore    *store.TasksTableClient
+	taskQueue    *RedisTaskClient
 	pollInterval time.Duration
 	batchSize    int
 }
 
 // NewPendingTaskForwarder constructs a PendingTaskForwarder.
-func NewPendingTaskForwarder(databaseURL string, taskStore *store.TaskStore, taskQueue *TaskQueue) *PendingTaskForwarder {
+func NewPendingTaskForwarder(databaseURL string, taskStore *store.TasksTableClient, taskQueue *RedisTaskClient) *PendingTaskForwarder {
 	return &PendingTaskForwarder{
 		databaseURL:  databaseURL,
 		taskStore:    taskStore,
@@ -60,8 +60,8 @@ func (f *PendingTaskForwarder) forwardBatch(ctx context.Context) {
 			return
 		}
 
-		forwardedCount, err := f.taskStore.ForwardPendingTasks(ctx, f.batchSize, func(c context.Context, item store.PendingQueueTask) error {
-			return f.taskQueue.EnqueueRaw(c, item.TaskID, item.QueueName, item.Payload)
+		forwardedCount, err := f.taskStore.ForwardPendingToRedis(ctx, f.batchSize, func(c context.Context, item store.PendingTask) error {
+			return f.taskQueue.AddTaskJSONBToRedis(c, item.TaskID, item.QueueName, item.UserTaskJSONB)
 		})
 		if err != nil {
 			slog.Warn("pending task forward batch failed", "error", err)

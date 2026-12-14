@@ -12,59 +12,63 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// TaskTypeProcess identifies the agent execution job.
-const TaskTypeProcess = "task:process"
+// ProcessingQueueTaskType identifies the agent execution job in Redis Asynq.
+const ProcessingQueueTaskType = "task:process"
 
-// ErrQueueSaturated indicates Redis is out of memory or unable to accept new tasks.
-var ErrQueueSaturated = errors.New("queue is saturated or out of memory")
+// RedisQueueFullErr indicates Redis is out of memory or unable to accept new tasks.
+var RedisQueueFullErr = errors.New("queue is saturated or out of memory")
 
-// TaskPayload represents task information placed onto the Redis queue.
-type TaskPayload struct {
-	ID           string    `json:"id"`
-	TenantID     string    `json:"tenant_id,omitempty"`
-	QueueName    string    `json:"queue_name,omitempty"`
-	Status       string    `json:"status"`
-	Instructions string    `json:"instructions"`
-	CreatedAt    time.Time `json:"created_at"`
+// QueuedTaskInRedis represents task information placed onto the Redis queue.
+type QueuedTaskInRedis struct {
+	ID            string    `json:"id"`
+	UserID        string    `json:"user_id,omitempty"`
+	QueueName     string    `json:"queue_name,omitempty"`
+	Status        string    `json:"status"`
+	UserGivenTask string    `json:"user_given_task"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
-// StreamEvent represents a real-time event broadcast to SSE subscribers.
-type StreamEvent struct {
-	EventID   string    `json:"event_id,omitempty"`
+// TaskUpdateToBrowser represents a real-time update broadcast to SSE subscribers.
+type TaskUpdateToBrowser struct {
+	LastUpdateID  string    `json:"event_id,omitempty"`
 	Type      string    `json:"type"` // "status", "thought", "tool_call", "tool_result", "plan", "done"
 	TaskID    string    `json:"task_id"`
-	Payload   any       `json:"payload"`
+	Data      any       `json:"payload"`
 	Timestamp time.Time `json:"timestamp"`
 }
 
-// TaskQueue manages enqueuing tasks and publishing streaming events via Redis.
-type TaskQueue struct {
+// RedisTaskClient manages adding tasks to Redis Asynq and sending live task updates via Redis.
+type RedisTaskClient struct {
 	asynqClient *asynq.Client
 	redisClient *redis.Client
 }
 
-// NewTaskQueue constructs a TaskQueue with the provided Asynq and Redis clients.
-func NewTaskQueue(asynqClient *asynq.Client, redisClient *redis.Client) *TaskQueue {
-	return &TaskQueue{
+// NewRedisTaskClient constructs a RedisTaskClient with the provided Asynq and Redis clients.
+func NewRedisTaskClient(asynqClient *asynq.Client, redisClient *redis.Client) *RedisTaskClient {
+	return &RedisTaskClient{
 		asynqClient: asynqClient,
 		redisClient: redisClient,
 	}
 }
 
-// Enqueue marshals the task payload and submits it to the appropriate priority queue.
-func (q *TaskQueue) Enqueue(ctx context.Context, payload TaskPayload) error {
-	data, err := json.Marshal(payload)
+// AddTaskToRedis marshals the task and submits it to the appropriate priority queue.
+func (q *RedisTaskClient) AddTaskToRedis(ctx context.Context, task QueuedTaskInRedis) error {
+	// 1. Serialize task struct into JSON bytes
+	data, err := json.Marshal(task)
 	if err != nil {
-		return fmt.Errorf("failed to marshal task payload: %w", err)
+		return fmt.Errorf("failed to marshal queued task: %w", err)
 	}
 
-	return q.EnqueueRaw(ctx, payload.ID, payload.QueueName, data)
+	// 2. Submit serialized task bytes to Redis Asynq
+	return q.AddTaskJSONBToRedis(ctx, task.ID, task.QueueName, data)
 }
 
-// EnqueueRaw submits a pre-serialized payload with a deterministic TaskID for idempotent dispatch.
-func (q *TaskQueue) EnqueueRaw(ctx context.Context, taskID string, queueName string, data []byte) error {
-	targetQueue := normalizeQueue(queueName)
+// AddTaskJSONBToRedis submits pre-serialized task JSON with a deterministic TaskID for idempotent dispatch.
+func (q *RedisTaskClient) AddTaskJSONBToRedis(ctx context.Context, taskID string, queueName string, data []byte) error {
+	// 1. Ensure queueName is valid (falls back to standard_run)
+	targetQueue := correctingQueueName(queueName)
 
+	// 2. Configure Asynq priority queue, retries, timeout, retention, and unique TaskID
 	opts := []asynq.Option{
 		asynq.Queue(targetQueue),
 		asynq.MaxRetry(3),
@@ -75,32 +79,34 @@ func (q *TaskQueue) EnqueueRaw(ctx context.Context, taskID string, queueName str
 		opts = append(opts, asynq.TaskID(taskID))
 	}
 
-	task := asynq.NewTask(TaskTypeProcess, data, opts...)
+	// 3. Push the job onto Redis Asynq
+	task := asynq.NewTask(ProcessingQueueTaskType, data, opts...) // Just creates client. 
+	_, err := q.asynqClient.EnqueueContext(ctx, task)	// This actually tries to add new row. 
 
-	_, err := q.asynqClient.EnqueueContext(ctx, task)
+	// 4. Ignore duplicate TaskID conflicts and map Redis memory/busy errors
 	if err != nil {
 		if errors.Is(err, asynq.ErrTaskIDConflict) {
 			return nil
 		}
-		if isRedisSaturatedError(err) {
-			return fmt.Errorf("%w: %v", ErrQueueSaturated, err)
+		if isRedisFullError(err) {
+			return fmt.Errorf("%w: %v", RedisQueueFullErr, err)
 		}
-		return fmt.Errorf("failed to enqueue task %s: %w", taskID, err)
+		return fmt.Errorf("failed to add task %s to redis: %w", taskID, err)
 	}
 
 	return nil
 }
 
-func normalizeQueue(name string) string {
-	switch name {
+func correctingQueueName(queueName string) string {
+	switch queueName {
 	case QueueInteractiveResume, QueueStandardRun, QueueEvalBatch:
-		return name
+		return queueName
 	default:
 		return QueueStandardRun
 	}
 }
 
-func isRedisSaturatedError(err error) bool {
+func isRedisFullError(err error) bool {
 	if err == nil {
 		return false
 	}
@@ -116,74 +122,87 @@ func channelName(taskID string) string {
 	return fmt.Sprintf("echo:task:%s:events", taskID)
 }
 
-func streamKey(taskID string) string {
+func taskProgressLogKeyRedis(taskID string) string {
 	return fmt.Sprintf("echo:task:%s:stream", taskID)
 }
 
-// PublishEvent records the event in a bounded Redis Stream (for Last-Event-ID replay)
+// SendRunningTaskUpdateToBrowser records the update in a Redis history (for Last-Event-ID replay)
 // and broadcasts it to the Redis Pub/Sub channel for live subscribers.
-func (q *TaskQueue) PublishEvent(ctx context.Context, event StreamEvent) error {
+func (q *RedisTaskClient) SendRunningTaskUpdateToBrowser(ctx context.Context, updateForBrowser TaskUpdateToBrowser) error {
+	// 1. Skip if Redis client is not configured
 	if q.redisClient == nil {
 		return nil
 	}
 
-	if event.Timestamp.IsZero() {
-		event.Timestamp = time.Now().UTC()
+	// 2. Stamp timestamp and serialize update to JSON
+	if updateForBrowser.Timestamp.IsZero() {
+		updateForBrowser.Timestamp = time.Now().UTC()
 	}
 
-	rawData, err := json.Marshal(event)
+	taskUpdateJSON, err := json.Marshal(updateForBrowser)
 	if err != nil {
-		return fmt.Errorf("failed to marshal stream event: %w", err)
+		return fmt.Errorf("failed to marshal task update: %w", err)
 	}
 
-	// Append to bounded Redis Stream for reconnect replay
-	key := streamKey(event.TaskID)
-	streamID, err := q.redisClient.XAdd(ctx, &redis.XAddArgs{
-		Stream: key,
+	// 3. Append to Redis Stream (max 1000 entries, 24h TTL) for reconnect replay
+	progressLogKey := taskProgressLogKeyRedis(updateForBrowser.TaskID)
+	lastUpdateID, err := q.redisClient.XAdd(ctx, &redis.XAddArgs{
+		Stream: progressLogKey,
 		MaxLen: 1000,
 		Approx: true,
-		Values: map[string]any{"data": string(rawData)},
+		Values: map[string]any{"data": string(taskUpdateJSON)},
 	}).Result()
+	
+	// Attach the Redis-generated lastUpdateID for SSE Last-Event-ID replay and set a 24h TTL
 	if err == nil {
-		event.EventID = streamID
-		_ = q.redisClient.Expire(ctx, key, 24*time.Hour).Err()
-		if updatedData, marshalErr := json.Marshal(event); marshalErr == nil {
-			rawData = updatedData
+		updateForBrowser.LastUpdateID = lastUpdateID
+		_ = q.redisClient.Expire(ctx, progressLogKey, 24*time.Hour).Err()
+
+		// after adding progressLogid, we are converting that updates to JSONbytes. 
+		if updatedJSON, marshalErr := json.Marshal(updateForBrowser); marshalErr == nil {
+			taskUpdateJSON = updatedJSON
 		}
 	}
 
-	return q.redisClient.Publish(ctx, channelName(event.TaskID), rawData).Err()
+	// 4. Broadcast live update at channelName channelName(updateForBrowser.TaskID). 
+	return q.redisClient.Publish(ctx, channelName(updateForBrowser.TaskID), taskUpdateJSON).Err()
 }
 
-// ReadMissedEvents fetches events from the Redis Stream strictly after lastEventID.
-func (q *TaskQueue) ReadMissedEvents(ctx context.Context, taskID string, lastEventID string) ([]StreamEvent, error) {
-	if q.redisClient == nil || lastEventID == "" {
+// GetUpdatesAfterLastUpdateID fetches updates from the Redis history strictly after lastUpdateID.
+func (q *RedisTaskClient) GetUpdatesAfterLastUpdateID(ctx context.Context, taskID string, lastUpdateID string) ([]TaskUpdateToBrowser, error) {
+	// 1. Skip if Redis is unconfigured or no Last-Event-ID was provided
+	if q.redisClient == nil || lastUpdateID == "" {
 		return nil, nil
 	}
 
-	entries, err := q.redisClient.XRange(ctx, streamKey(taskID), "("+lastEventID, "+").Result()
+	// 2. Read stream entries strictly after lastUpdateID using "(" exclusive range
+	entries, err := q.redisClient.XRange(ctx, taskProgressLogKeyRedis(taskID), "("+lastUpdateID, "+").Result()
 	if err != nil {
-		return nil, fmt.Errorf("failed to read missed stream events: %w", err)
+		return nil, fmt.Errorf("failed to read missed task updates: %w", err)
 	}
 
-	missed := make([]StreamEvent, 0, len(entries))
+	// 3. Decode each stored JSON entry into TaskUpdateToBrowser structs/
+	// each entry have it's own id. 
+	missed := make([]TaskUpdateToBrowser, 0, len(entries))
 	for _, entry := range entries {
 		raw, ok := entry.Values["data"].(string)
 		if !ok {
 			continue
 		}
-		var ev StreamEvent
-		if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+
+		var upd TaskUpdateToBrowser
+		if err := json.Unmarshal([]byte(raw), &upd); err != nil {
 			continue
 		}
-		ev.EventID = entry.ID
-		missed = append(missed, ev)
+
+		upd.LastUpdateID = entry.ID
+		missed = append(missed, upd)
 	}
 	return missed, nil
 }
 
-// SubscribeToTaskChannel opens a Redis Pub/Sub subscription on the task's event channel.
-func (q *TaskQueue) SubscribeToTaskChannel(ctx context.Context, taskID string) *redis.PubSub {
+// CreateListenerToTask opens a Redis Pub/Sub subscription on the task's update channel.
+func (q *RedisTaskClient) CreateListenerToTask(ctx context.Context, taskID string) *redis.PubSub {
 	if q.redisClient == nil {
 		return nil
 	}
@@ -191,7 +210,7 @@ func (q *TaskQueue) SubscribeToTaskChannel(ctx context.Context, taskID string) *
 }
 
 // Close gracefully releases client resources.
-func (q *TaskQueue) Close() error {
+func (q *RedisTaskClient) Close() error {
 	if q.asynqClient != nil {
 		_ = q.asynqClient.Close()
 	}
