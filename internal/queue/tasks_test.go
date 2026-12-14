@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestNormalizeQueue(t *testing.T) {
+func TestCorrectingQueueName(t *testing.T) {
 	tests := []struct {
 		input string
 		want  string
@@ -18,20 +18,20 @@ func TestNormalizeQueue(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		if got := normalizeQueue(tc.input); got != tc.want {
-			t.Errorf("normalizeQueue(%q) = %q, want %q", tc.input, got, tc.want)
+		if got := correctingQueueName(tc.input); got != tc.want {
+			t.Errorf("correctingQueueName(%q) = %q, want %q", tc.input, got, tc.want)
 		}
 	}
 }
 
-func TestIsRedisSaturatedError(t *testing.T) {
-	if isRedisSaturatedError(nil) {
+func TestIsRedisFullError(t *testing.T) {
+	if isRedisFullError(nil) {
 		t.Error("expected false for nil error")
 	}
-	if !isRedisSaturatedError(errors.New("OOM command not allowed when used memory > 'maxmemory'")) {
+	if !isRedisFullError(errors.New("OOM command not allowed when used memory > 'maxmemory'")) {
 		t.Error("expected true for OOM error")
 	}
-	if isRedisSaturatedError(errors.New("connection refused")) {
+	if isRedisFullError(errors.New("connection refused")) {
 		t.Error("expected false for generic connection error")
 	}
 }
