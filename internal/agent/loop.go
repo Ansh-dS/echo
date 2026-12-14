@@ -28,7 +28,7 @@ type AIResponse struct {
 // AIClient defines the interface to interact with the LLM.
 type AIClient interface {
 	// DecideNextStep sends instructions and historical checkpoints to the AI and waits for its reply.
-	DecideNextStep(ctx context.Context, instructions string, history []store.CheckpointItem) (*AIResponse, error)
+	DecideNextStep(ctx context.Context, instructions string, history []store.TaskStep) (*AIResponse, error)
 }
 
 // ToolRunner defines the interface for executing tools requested by the AI.
@@ -39,13 +39,13 @@ type ToolRunner interface {
 
 // TaskStatusUpdater updates the overall status of the task in the database.
 type TaskStatusUpdater interface {
-	// UpdateStatus transitions the task's state in PostgreSQL (e.g. running, completed, failed).
-	UpdateStatus(ctx context.Context, taskID string, status string) error
+	// UpdateTaskStatus transitions the task's state in PostgreSQL (e.g. running, completed, failed).
+	UpdateTaskStatus(ctx context.Context, taskID string, status string) error
 }
 
 // AgentLoop orchestrates the continuous reasoning and execution cycle for a task.
 type AgentLoop struct {
-	store         store.CheckpointStore
+	store         store.TaskStepsHistoryClient
 	ai            AIClient
 	toolRunner    ToolRunner
 	statusUpdater TaskStatusUpdater
@@ -54,7 +54,7 @@ type AgentLoop struct {
 
 // LoopConfig configures the dependencies and constraints of the AgentLoop.
 type LoopConfig struct {
-	Store         store.CheckpointStore
+	Store         store.TaskStepsHistoryClient
 	AI            AIClient
 	ToolRunner    ToolRunner
 	StatusUpdater TaskStatusUpdater
@@ -89,13 +89,13 @@ func (l *AgentLoop) Run(ctx context.Context, taskID string, instructions string)
 
 	// Step 1: Update overall status to 'running' if status updater is provided
 	if l.statusUpdater != nil {
-		if err := l.statusUpdater.UpdateStatus(ctx, taskID, "running"); err != nil {
+		if err := l.statusUpdater.UpdateTaskStatus(ctx, taskID, "running"); err != nil {
 			slog.Warn("failed to update task status to running", "task_id", taskID, "error", err)
 		}
 	}
 
 	// Step 2: Load previous steps from checkpoint store to resume from where it left off
-	history, err := l.store.GetHistory(ctx, taskID)
+	history, err := l.store.GetTaskStepsHistory(ctx, taskID)
 	if err != nil {
 		return fmt.Errorf("failed to load checkpoint history for task %s: %w", taskID, err)
 	}
@@ -103,17 +103,17 @@ func (l *AgentLoop) Run(ctx context.Context, taskID string, instructions string)
 	if len(history) > 0 {
 		slog.Info("resuming task from previous checkpoints",
 			"task_id", taskID,
-			"resumed_step", history[len(history)-1].Step,
+			"resumed_step", history[len(history)-1].StepIndx,
 			"total_prior_actions", len(history),
 		)
 	} else {
 		// Record initial task start milestone
-		_, _ = l.store.Append(ctx, store.CheckpointItem{
+		_, _ = l.store.AppendNewStep(ctx, store.TaskStep{
 			TaskID:  taskID,
-			Type:    store.CheckpointTypeSystem,
-			Content: fmt.Sprintf("Task initialized with instructions: %s", instructions),
+			Type:    store.StepSystem,
+			StepOutput: fmt.Sprintf("Task initialized with instructions: %s", instructions),
 		})
-		history, _ = l.store.GetHistory(ctx, taskID)
+		history, _ = l.store.GetTaskStepsHistory(ctx, taskID)
 	}
 
 	// Main Working Cycle
@@ -137,10 +137,10 @@ func (l *AgentLoop) Run(ctx context.Context, taskID string, instructions string)
 
 		// Save any AI thoughts/reasoning to the checkpoint store
 		if aiReply.Thought != "" {
-			_, err := l.store.Append(ctx, store.CheckpointItem{
+			_, err := l.store.AppendNewStep(ctx, store.TaskStep{
 				TaskID:  taskID,
-				Type:    store.CheckpointTypeThought,
-				Content: aiReply.Thought,
+				Type:    store.StepThought,
+				StepOutput: aiReply.Thought,
 			})
 			if err != nil {
 				slog.Error("failed to save AI thought checkpoint", "task_id", taskID, "error", err)
@@ -152,14 +152,14 @@ func (l *AgentLoop) Run(ctx context.Context, taskID string, instructions string)
 			// Step 6: Work is finished. Save completion action and mark task completed.
 			slog.Info("AI declared task complete", "task_id", taskID, "final_reply", aiReply.FinalReply)
 
-			_, _ = l.store.Append(ctx, store.CheckpointItem{
+			_, _ = l.store.AppendNewStep(ctx, store.TaskStep{
 				TaskID:  taskID,
-				Type:    store.CheckpointTypeAction,
-				Content: fmt.Sprintf("Task completed: %s", aiReply.FinalReply),
+				Type:    store.StepAction,
+				StepOutput: fmt.Sprintf("Task completed: %s", aiReply.FinalReply),
 			})
 
 			if l.statusUpdater != nil {
-				if err := l.statusUpdater.UpdateStatus(ctx, taskID, "completed"); err != nil {
+				if err := l.statusUpdater.UpdateTaskStatus(ctx, taskID, "completed"); err != nil {
 					return fmt.Errorf("failed to update task status to completed: %w", err)
 				}
 			}
@@ -184,10 +184,10 @@ func (l *AgentLoop) Run(ctx context.Context, taskID string, instructions string)
 				metadata["arguments"] = toolCall.Arguments
 			}
 
-			_, err = l.store.Append(ctx, store.CheckpointItem{
+			_, err = l.store.AppendNewStep(ctx, store.TaskStep{
 				TaskID:   taskID,
-				Type:     store.CheckpointTypeToolCall,
-				Content:  toolReqContent,
+				Type:     store.StepToolCall,
+				StepOutput: toolReqContent,
 				Metadata: metadata,
 			})
 			if err != nil {
@@ -206,10 +206,10 @@ func (l *AgentLoop) Run(ctx context.Context, taskID string, instructions string)
 			}
 
 			// 5c. Save the tool's output to the checkpoint store
-			_, err = l.store.Append(ctx, store.CheckpointItem{
+			_, err = l.store.AppendNewStep(ctx, store.TaskStep{
 				TaskID:  taskID,
-				Type:    store.CheckpointTypeToolResult,
-				Content: toolOutput,
+				Type:    store.StepToolResult,
+				StepOutput: toolOutput,
 				Metadata: map[string]any{
 					"tool_name": toolCall.Name,
 					"success":   runErr == nil,
@@ -220,7 +220,7 @@ func (l *AgentLoop) Run(ctx context.Context, taskID string, instructions string)
 			}
 
 			// 5d. Reload history and repeat from step 3
-			history, err = l.store.GetHistory(ctx, taskID)
+			history, err = l.store.GetTaskStepsHistory(ctx, taskID)
 			if err != nil {
 				return fmt.Errorf("failed to refresh checkpoint history: %w", err)
 			}
@@ -234,7 +234,7 @@ func (l *AgentLoop) Run(ctx context.Context, taskID string, instructions string)
 
 	// If maximum step limit was reached without completion
 	if l.statusUpdater != nil {
-		_ = l.statusUpdater.UpdateStatus(ctx, taskID, "failed")
+		_ = l.statusUpdater.UpdateTaskStatus(ctx, taskID, "failed")
 	}
 	return fmt.Errorf("task %s exceeded maximum step limit of %d", taskID, l.maxSteps)
 }

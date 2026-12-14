@@ -36,17 +36,17 @@ func (s *Server) PushLiveTaskUpdates(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 
 	// Send initial connection event/message
-	initialEvent := queue.StreamEvent{
+	initialEvent := queue.TaskUpdateToBrowser{
 		Type:      "connected",
 		TaskID:    taskID,
-		Payload:   "SSE connection established",
+		Data:      "SSE connection established",
 		Timestamp: time.Now().UTC(),
 	}
 	pushEventToBrowser(w, flusher, initialEvent)
 
 	// 4. Subscribe to this task's Redis Pub/Sub channel and close it when the client disconnects
 	clientCtx := r.Context()
-	redisSubscription := s.queue.SubscribeToTaskChannel(clientCtx, taskID)
+	redisSubscription := s.queue.CreateListenerToTask(clientCtx, taskID)
 	if redisSubscription != nil {
 		defer redisSubscription.Close()
 	}
@@ -57,7 +57,7 @@ func (s *Server) PushLiveTaskUpdates(w http.ResponseWriter, r *http.Request) {
 		lastEventID = r.URL.Query().Get("last_event_id")
 	}
 	if lastEventID != "" {
-		if missedEvents, err := s.queue.ReadMissedEvents(clientCtx, taskID, lastEventID); err == nil {
+		if missedEvents, err := s.queue.GetUpdatesAfterLastUpdateID(clientCtx, taskID, lastEventID); err == nil {
 			for _, missed := range missedEvents {
 				pushEventToBrowser(w, flusher, missed)
 			}
@@ -98,8 +98,8 @@ func (s *Server) PushLiveTaskUpdates(w http.ResponseWriter, r *http.Request) {
 }
 
 // readTaskUpdatesFromRedis reads raw JSON messages from Redis Pub/Sub and forwards parsed events.
-func readTaskUpdatesFromRedis(ctx context.Context, subscription *redis.PubSub) <-chan *queue.StreamEvent {
-	parsedEvents := make(chan *queue.StreamEvent, 32)
+func readTaskUpdatesFromRedis(ctx context.Context, subscription *redis.PubSub) <-chan *queue.TaskUpdateToBrowser {
+	parsedEvents := make(chan *queue.TaskUpdateToBrowser, 32)
 	if subscription == nil {
 		return parsedEvents
 	}
@@ -115,7 +115,7 @@ func readTaskUpdatesFromRedis(ctx context.Context, subscription *redis.PubSub) <
 				if !channelOpen {
 					return
 				}
-				var parsed queue.StreamEvent
+				var parsed queue.TaskUpdateToBrowser
 				if err := json.Unmarshal([]byte(redisMsg.Payload), &parsed); err == nil {
 					select {
 					case parsedEvents <- &parsed:
@@ -131,14 +131,14 @@ func readTaskUpdatesFromRedis(ctx context.Context, subscription *redis.PubSub) <
 }
 
 // pushEventToBrowser serializes and flushes an event to the HTTP response writer.
-func pushEventToBrowser(w http.ResponseWriter, flusher http.Flusher, event queue.StreamEvent) {
+func pushEventToBrowser(w http.ResponseWriter, flusher http.Flusher, event queue.TaskUpdateToBrowser) {
 	data, err := json.Marshal(event)
 	if err != nil {
 		return
 	}
 
-	if event.EventID != "" {
-		_, _ = fmt.Fprintf(w, "id: %s\n", event.EventID)
+	if event.LastUpdateID != "" {
+		_, _ = fmt.Fprintf(w, "id: %s\n", event.LastUpdateID)
 	}
 	_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.Type, data)
 	flusher.Flush()

@@ -77,7 +77,7 @@ func run() error {
 	defer dbPool.Close()
 
 	// 2. Initialize Stores and Queues
-	taskStore := store.NewTaskStore(dbPool)
+	tasksTableClient := store.NewTasksTableClient(dbPool)
 
 	queueCfg := queue.Config{
 		RedisAddr: cfg.RedisAddr,
@@ -85,15 +85,15 @@ func run() error {
 	}
 	asynqClient := queue.NewAsynqClient(queueCfg)
 	redisClient := queue.NewRedisClient(queueCfg)
-	taskQueue := queue.NewTaskQueue(asynqClient, redisClient)
+	taskQueue := queue.NewRedisTaskClient(asynqClient, redisClient)
 	defer taskQueue.Close()
 
 	// Forward pending tasks from PostgreSQL to Redis Asynq (LISTEN/NOTIFY + SKIP LOCKED poll)
-	pendingTaskForwarder := queue.NewPendingTaskForwarder(cfg.DatabaseURL, taskStore, taskQueue)
+	pendingTaskForwarder := queue.NewPendingTaskForwarder(cfg.DatabaseURL, tasksTableClient, taskQueue)
 	go pendingTaskForwarder.Run(ctx)
 
 	// 3. Initialize HTTP API Server and Router
-	apiServer := api.NewServer(taskStore, taskQueue)
+	apiServer := api.NewServer(tasksTableClient, taskQueue)
 	router := api.NewRouter(apiServer)
 
 	server := &http.Server{
