@@ -12,28 +12,28 @@ import (
 	"github/Ansh-dS/echo/internal/store"
 )
 
-// single tanent/user con only open 'x' tasks. 
-const defaultMaxActivePerTenant = 10
+// single user can only open 'x' tasks.
+const defaultMaxActivePerUser = 10
 
 // Server serves all HTTP endpoints for tasks and live updates.
 type Server struct {
-	taskStore          *store.TaskStore
-	queue              *queue.TaskQueue
-	maxActivePerTenant int
+	taskStore        *store.TasksTableClient
+	queue            *queue.RedisTaskClient
+	maxActivePerUser int
 }
 
 // NewServer constructs an API Server with its database and queue dependencies.
-func NewServer(taskStore *store.TaskStore, queue *queue.TaskQueue) *Server {
+func NewServer(taskStore *store.TasksTableClient, queue *queue.RedisTaskClient) *Server {
 	return &Server{
-		taskStore:          taskStore,
-		queue:              queue,
-		maxActivePerTenant: defaultMaxActivePerTenant,
+		taskStore:        taskStore,
+		queue:            queue,
+		maxActivePerUser: defaultMaxActivePerUser,
 	}
 }
 
 // createTaskRequest represents the JSON request payload to create a task.
 type createTaskRequest struct {
-	TenantID     string `json:"tenant_id,omitempty"`
+	UserID       string `json:"user_id,omitempty"`
 	QueueName    string `json:"queue_name,omitempty"`
 	Instructions string `json:"instructions"`
 }
@@ -51,23 +51,23 @@ func (s *Server) CreateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. Resolve tenantID from body, X-Tenant-ID header, or default
-	tenantID := strings.TrimSpace(req.TenantID)
-	if tenantID == "" {
-		tenantID = strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
+	// 2. Resolve userID from body, X-User-ID header, or default
+	userID := strings.TrimSpace(req.UserID)
+	if userID == "" {
+		userID = strings.TrimSpace(r.Header.Get("X-User-ID"))
 	}
-	if tenantID == "" {
-		tenantID = "default"
+	if userID == "" {
+		userID = "default"
 	}
 
-	// 3. Persist task and pending queue entry atomically (enforcing tenant limit)
-	task, err := s.taskStore.CreateTaskWithPendingQueue(ctx, tenantID, req.QueueName, req.Instructions, s.maxActivePerTenant)
+	// 3. Persist task and pending queue entry atomically (enforcing user limit)
+	task, err := s.taskStore.CreateTaskInTasksAndPTaskTable(ctx, userID, req.QueueName, req.Instructions, s.maxActivePerUser)
 	if err != nil {
-		if errors.Is(err, store.ErrTenantLimitExceeded) {
-			writeJSONError(w, http.StatusTooManyRequests, "active task limit exceeded for tenant")
+		if errors.Is(err, store.ErrUserLimitExceeded) {
+			writeJSONError(w, http.StatusTooManyRequests, "active task limit exceeded for user")
 			return
 		}
-		if errors.Is(err, queue.ErrQueueSaturated) {
+		if errors.Is(err, queue.RedisQueueFullErr) {
 			writeJSONError(w, http.StatusServiceUnavailable, "queue is saturated, try again later")
 			return
 		}
@@ -88,7 +88,7 @@ func (s *Server) GetTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	task, err := s.taskStore.GetByID(r.Context(), taskID)
+	task, err := s.taskStore.GetTaskByID(r.Context(), taskID)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "task not found")
 		return
@@ -99,7 +99,7 @@ func (s *Server) GetTask(w http.ResponseWriter, r *http.Request) {
 
 // ListTasks handles GET /tasks: returns the most recent tasks.
 func (s *Server) ListTasks(w http.ResponseWriter, r *http.Request) {
-	tasks, err := s.taskStore.ListRecent(r.Context(), 30)
+	tasks, err := s.taskStore.ListRecentTasks(r.Context(), 30)
 	if err != nil {
 		slog.Error("failed to list tasks", "error", err)
 		writeJSONError(w, http.StatusInternalServerError, "failed to list tasks")
@@ -119,7 +119,7 @@ func (s *Server) ApproveTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	task, err := s.taskStore.GetByID(ctx, taskID)
+	task, err := s.taskStore.GetTaskByID(ctx, taskID)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "task not found")
 		return
@@ -130,16 +130,16 @@ func (s *Server) ApproveTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.taskStore.UpdateStatus(ctx, taskID, "running"); err != nil {
+	if err := s.taskStore.UpdateTaskStatus(ctx, taskID, "running"); err != nil {
 		slog.Error("failed to update task status to running", "task_id", taskID, "error", err)
 		writeJSONError(w, http.StatusInternalServerError, "failed to approve task")
 		return
 	}
 
-	_ = s.queue.PublishEvent(ctx, queue.StreamEvent{
-		Type:    "status",
-		TaskID:  taskID,
-		Payload: map[string]string{"status": "running"},
+	_ = s.queue.SendRunningTaskUpdateToBrowser(ctx, queue.TaskUpdateToBrowser{
+		Type:   "status",
+		TaskID: taskID,
+		Data:   map[string]string{"status": "running"},
 	})
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "running"})
