@@ -61,7 +61,7 @@ CREATE OR REPLACE FUNCTION pending_task_notifier()
 RETURNS TRIGGER
 AS $$
 BEGIN
-    PERFORM pg_notify('pending_tasks', NEW.id::text);
+    PERFORM pg_notify('pending_task_notifier_channel', NEW.id::text);
     RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
