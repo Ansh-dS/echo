@@ -89,7 +89,7 @@ func run() error {
 	defer taskQueue.Close()
 
 	// Forward pending tasks from PostgreSQL to Redis Asynq (LISTEN/NOTIFY + SKIP LOCKED poll)
-	pendingTaskForwarder := queue.NewPendingTaskForwarder(cfg.DatabaseURL, tasksTableClient, taskQueue)
+	pendingTaskForwarder := queue.NewPendingTaskToRedisForwarder(cfg.DatabaseURL, tasksTableClient, taskQueue)
 	go pendingTaskForwarder.Run(ctx)
 
 	// 3. Initialize HTTP API Server and Router
