@@ -99,7 +99,7 @@ func (f *PendingTaskToRedisForwarder) connectingToChannelAndListenNotifications(
 			}
 			
 			select {
-			case notifyCh <- struct{}{}:
+			case notifyCh <- struct{}{}: //we don't add anything when notifyCh full. 
 			default:
 			}
 		}
