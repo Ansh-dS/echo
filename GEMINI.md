@@ -51,3 +51,8 @@
 ✅ Study and adapt patterns from the most respected repositories in your current tech stack.
 ❌ Reinventing the wheel with non-standard folder structures or architectural paradigms.
 *   **Example:** If building a React application, observe how libraries like `React Query` or `Radix UI` structure their internal hooks and component props to inform your own design choices.
+
+## 11. Write and keep code in small, clean, well-divided blocks.
+✅ Structure new or modified code into small, focused helpers and clear, readable blocks from the start.
+❌ Writing giant 100+ line functions or tangled inline logic.
+*   **Example:** Instead of keeping setup, main loop, completion, and error handling all inside one `Run()` function, extract focused helpers like `loadInitialState()`, `runStep()`, and `completeTask()` so each piece is easy to read and review.
