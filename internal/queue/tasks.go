@@ -126,9 +126,9 @@ func taskProgressLogKeyRedis(taskID string) string {
 	return fmt.Sprintf("echo:task:%s:stream", taskID)
 }
 
-// SendRunningTaskUpdateToBrowser records the update in a Redis history (for Last-Event-ID replay)
+// SaveAndPublishTaskUpdateInRedis records the update in a Redis history (for Last-Event-ID replay)
 // and broadcasts it to the Redis Pub/Sub channel for live subscribers.
-func (q *RedisTaskClient) SendRunningTaskUpdateToBrowser(ctx context.Context, updateForBrowser TaskUpdateToBrowser) error {
+func (q *RedisTaskClient) SaveAndPublishTaskUpdateInRedis (ctx context.Context, updateForBrowser TaskUpdateToBrowser) error {
 	// 1. Skip if Redis client is not configured
 	if q.redisClient == nil {
 		return nil
