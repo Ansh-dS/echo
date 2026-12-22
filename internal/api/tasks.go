@@ -136,7 +136,7 @@ func (s *Server) ApproveTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = s.queue.SendRunningTaskUpdateToBrowser(ctx, queue.TaskUpdateToBrowser{
+	_ = s.queue.SaveAndPublishTaskUpdateInRedis(ctx, queue.TaskUpdateToBrowser{
 		Type:   "status",
 		TaskID: taskID,
 		Data:   map[string]string{"status": "running"},
