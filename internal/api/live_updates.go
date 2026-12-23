@@ -28,7 +28,7 @@ func (s *Server) PushLiveTaskUpdatesToBrowser(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	// 2. Configure SSE headers of 'w' and send the initial connection confirmation update
+	// 2. Configure SSE headers and send the initial connection confirmation update
 	configureSSEHeaders(w)
 	sendUpdateToBrowser(w, liveStreamFlusher, queue.TaskUpdateToBrowser{
 		Type:      "connected",
@@ -39,7 +39,7 @@ func (s *Server) PushLiveTaskUpdatesToBrowser(w http.ResponseWriter, r *http.Req
 
 	// 3. Subscribe to live Redis updates and replay any updates missed before reconnect
 	clientCtx := r.Context()
-	redisSubscription := s.queue.CreateListenerToTask(clientCtx, taskID)
+	redisSubscription := s.queue.SubscribeToRedisChannelForTaskUpdates(clientCtx, taskID)
 	if redisSubscription != nil {
 		defer redisSubscription.Close()
 	}
@@ -93,6 +93,7 @@ func streamLiveUpdates(
 	keepAliveTicker := time.NewTicker(15 * time.Second)
 	defer keepAliveTicker.Stop()
 
+	// Forward decoded updates, send 15s keep-alive heartbeats, or exit on client disconnect
 	for {
 		select {
 		case <-ctx.Done():
@@ -128,6 +129,7 @@ func readTaskUpdatesFromRedis(ctx context.Context, subscription *redis.PubSub) <
 	redisMessages := subscription.Channel()
 	go func() {
 		defer close(liveUpdates)
+		// Continuously read raw Redis Pub/Sub messages, unmarshal JSON, and push to liveUpdates until closed
 		for {
 			select {
 			case <-ctx.Done():
