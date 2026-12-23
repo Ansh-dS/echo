@@ -30,11 +30,11 @@ type QueuedTaskInRedis struct {
 
 // TaskUpdateToBrowser represents a real-time update broadcast to SSE subscribers.
 type TaskUpdateToBrowser struct {
-	LastUpdateID  string    `json:"event_id,omitempty"`
-	Type      string    `json:"type"` // "status", "thought", "tool_call", "tool_result", "plan", "done"
-	TaskID    string    `json:"task_id"`
-	Data      any       `json:"payload"`
-	Timestamp time.Time `json:"timestamp"`
+	LastUpdateID string    `json:"event_id,omitempty"`
+	Type         string    `json:"type"` // "status", "thought", "tool_call", "tool_result", "plan", "done"
+	TaskID       string    `json:"task_id"`
+	Data         any       `json:"payload"`
+	Timestamp    time.Time `json:"timestamp"`
 }
 
 // RedisTaskClient manages adding tasks to Redis Asynq and sending live task updates via Redis.
@@ -80,8 +80,8 @@ func (q *RedisTaskClient) AddTaskJSONBToRedis(ctx context.Context, taskID string
 	}
 
 	// 3. Push the job onto Redis Asynq
-	task := asynq.NewTask(ProcessingQueueTaskType, data, opts...) // Just creates client. 
-	_, err := q.asynqClient.EnqueueContext(ctx, task)	// This actually tries to add new row. 
+	task := asynq.NewTask(ProcessingQueueTaskType, data, opts...) // Just creates client.
+	_, err := q.asynqClient.EnqueueContext(ctx, task)             // This actually tries to add new row.
 
 	// 4. Ignore duplicate TaskID conflicts and map Redis memory/busy errors
 	if err != nil {
@@ -128,7 +128,7 @@ func taskProgressLogKeyRedis(taskID string) string {
 
 // SaveAndPublishTaskUpdateInRedis records the update in a Redis history (for Last-Event-ID replay)
 // and broadcasts it to the Redis Pub/Sub channel for live subscribers.
-func (q *RedisTaskClient) SaveAndPublishTaskUpdateInRedis (ctx context.Context, updateForBrowser TaskUpdateToBrowser) error {
+func (q *RedisTaskClient) SaveAndPublishTaskUpdateInRedis(ctx context.Context, updateForBrowser TaskUpdateToBrowser) error {
 	// 1. Skip if Redis client is not configured
 	if q.redisClient == nil {
 		return nil
@@ -152,37 +152,43 @@ func (q *RedisTaskClient) SaveAndPublishTaskUpdateInRedis (ctx context.Context, 
 		Approx: true,
 		Values: map[string]any{"data": string(taskUpdateJSON)},
 	}).Result()
-	
+
 	// Attach the Redis-generated lastUpdateID for SSE Last-Event-ID replay and set a 24h TTL
 	if err == nil {
 		updateForBrowser.LastUpdateID = lastUpdateID
 		_ = q.redisClient.Expire(ctx, progressLogKey, 24*time.Hour).Err()
 
-		// after adding progressLogid, we are converting that updates to JSONbytes. 
+		// after adding progressLogid, we are converting that updates to JSONbytes.
 		if updatedJSON, marshalErr := json.Marshal(updateForBrowser); marshalErr == nil {
 			taskUpdateJSON = updatedJSON
 		}
 	}
 
-	// 4. Broadcast live update at channelName channelName(updateForBrowser.TaskID). 
+	// 4. Broadcast live update at channelName channelName(updateForBrowser.TaskID).
 	return q.redisClient.Publish(ctx, channelName(updateForBrowser.TaskID), taskUpdateJSON).Err()
 }
 
-// GetUpdatesAfterLastUpdateID fetches updates from the Redis history strictly after lastUpdateID.
+// GetUpdatesAfterLastUpdateID fetches updates from the Redis history strictly after lastUpdateID,
+// or from the beginning of the stream when lastUpdateID is empty.
 func (q *RedisTaskClient) GetUpdatesAfterLastUpdateID(ctx context.Context, taskID string, lastUpdateID string) ([]TaskUpdateToBrowser, error) {
-	// 1. Skip if Redis is unconfigured or no Last-Event-ID was provided
-	if q.redisClient == nil || lastUpdateID == "" {
+	// 1. Skip if Redis is unconfigured
+	if q.redisClient == nil {
 		return nil, nil
 	}
 
-	// 2. Read stream entries strictly after lastUpdateID using "(" exclusive range
-	entries, err := q.redisClient.XRange(ctx, taskProgressLogKeyRedis(taskID), "("+lastUpdateID, "+").Result()
+	// 2. Read from the beginning ("-") on first connect, or strictly after lastUpdateID ("(") on reconnect
+	startRange := "-"
+	if lastUpdateID != "" {
+		startRange = "(" + lastUpdateID
+	}
+
+	entries, err := q.redisClient.XRange(ctx, taskProgressLogKeyRedis(taskID), startRange, "+").Result()
 	if err != nil {
 		return nil, fmt.Errorf("failed to read missed task updates: %w", err)
 	}
 
 	// 3. Decode each stored JSON entry into TaskUpdateToBrowser structs/
-	// each entry have it's own id. 
+	// each entry have it's own id.
 	missed := make([]TaskUpdateToBrowser, 0, len(entries))
 	for _, entry := range entries {
 		raw, ok := entry.Values["data"].(string)
@@ -201,8 +207,8 @@ func (q *RedisTaskClient) GetUpdatesAfterLastUpdateID(ctx context.Context, taskI
 	return missed, nil
 }
 
-// CreateListenerToTask opens a Redis Pub/Sub subscription on the task's update channel.
-func (q *RedisTaskClient) CreateListenerToTask(ctx context.Context, taskID string) *redis.PubSub {
+// SubscribeToRedisChannelForTaskUpdates opens a Redis Pub/Sub subscription on the task's update channel.
+func (q *RedisTaskClient) SubscribeToRedisChannelForTaskUpdates(ctx context.Context, taskID string) *redis.PubSub {
 	if q.redisClient == nil {
 		return nil
 	}

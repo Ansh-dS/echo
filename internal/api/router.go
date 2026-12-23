@@ -6,23 +6,23 @@ import (
 
 // NewRouter constructs and configures HTTP routes for the API gateway.
 func NewRouter(s *Server) http.Handler {
-	mux := http.NewServeMux()
+	router := http.NewServeMux()
 
 	// Task endpoints
-	mux.HandleFunc("POST /task", s.CreateTask)
-	mux.HandleFunc("GET /tasks", s.ListTasks)
-	mux.HandleFunc("GET /tasks/{id}", s.GetTask)
-	mux.HandleFunc("POST /tasks/{id}/approve", s.ApproveTask)
+	router.HandleFunc("POST /task", s.CreateTask)
+	router.HandleFunc("GET /tasks", s.ListTasks)
+	router.HandleFunc("GET /tasks/{id}", s.GetTask)
+	router.HandleFunc("POST /tasks/{id}/approve", s.ApproveTask)
 
 	// Live event streaming endpoint
-	mux.HandleFunc("GET /tasks/{id}/events", s.PushLiveTaskUpdatesToBrowser)
+	router.HandleFunc("GET /tasks/{id}/events", s.PushLiveTaskUpdatesToBrowser)
 
 	// Health check endpoint
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+	router.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
-	return enableCORS(mux)
+	return enableCORS(router)
 }
 
 // enableCORS adds standard CORS headers for local web dashboard communication.

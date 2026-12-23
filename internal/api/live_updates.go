@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -37,18 +39,23 @@ func (s *Server) PushLiveTaskUpdatesToBrowser(w http.ResponseWriter, r *http.Req
 		Timestamp: time.Now().UTC(),
 	})
 
-	// 3. Subscribe to live Redis updates and replay any updates missed before reconnect
+	// 3. Subscribe to live Redis Pub/Sub BEFORE replaying the Stream so no updates are lost in between.
 	clientCtx := r.Context()
-	redisSubscription := s.queue.CreateListenerToTask(clientCtx, taskID)
+	redisSubscription := s.queue.SubscribeToRedisChannelForTaskUpdates(clientCtx, taskID)
 	if redisSubscription != nil {
 		defer redisSubscription.Close()
 	}
 
-	s.replayMissedUpdates(clientCtx, w, liveStreamFlusher, r, taskID)
+	// Edge case: even on first connect (empty Last-Event-ID), replay from the start of the Stream
+	// in case the worker already published early updates (e.g. "running") before SSE connected.
+	lastSentID, alreadyDone := s.replayMissedUpdates(clientCtx, w, liveStreamFlusher, r, taskID)
+	if alreadyDone {
+		return
+	}
 
 	// 4. Parse incoming Redis messages in the background and stream them until done or disconnect
 	liveUpdates := readTaskUpdatesFromRedis(clientCtx, redisSubscription)
-	streamLiveUpdates(clientCtx, w, liveStreamFlusher, taskID, liveUpdates)
+	streamLiveUpdates(clientCtx, w, liveStreamFlusher, taskID, lastSentID, liveUpdates)
 }
 
 func configureSSEHeaders(w http.ResponseWriter) {
@@ -58,28 +65,37 @@ func configureSSEHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Accel-Buffering", "no")
 }
 
+func extractLastUpdateID(r *http.Request) string {
+	if lastUpdateID := r.Header.Get("Last-Event-ID"); lastUpdateID != "" {
+		return lastUpdateID
+	}
+	return r.URL.Query().Get("last_event_id")
+}
+
 func (s *Server) replayMissedUpdates(
 	ctx context.Context,
 	w http.ResponseWriter,
 	liveStreamFlusher http.Flusher,
 	r *http.Request,
 	taskID string,
-) {
-	lastUpdateID := r.Header.Get("Last-Event-ID")
-	if lastUpdateID == "" {
-		lastUpdateID = r.URL.Query().Get("last_event_id")
-	}
-	if lastUpdateID == "" {
-		return
-	}
-
+) (string, bool) {
+	lastUpdateID := extractLastUpdateID(r)
 	missedUpdates, err := s.queue.GetUpdatesAfterLastUpdateID(ctx, taskID, lastUpdateID)
 	if err != nil {
-		return
+		return "", false
 	}
+
+	lastSentID := ""
 	for _, missedUpdate := range missedUpdates {
 		sendUpdateToBrowser(w, liveStreamFlusher, missedUpdate)
+		if missedUpdate.LastUpdateID != "" {
+			lastSentID = missedUpdate.LastUpdateID
+		}
+		if missedUpdate.Type == "done" {
+			return lastSentID, true
+		}
 	}
+	return lastSentID, false
 }
 
 func streamLiveUpdates(
@@ -87,12 +103,14 @@ func streamLiveUpdates(
 	w http.ResponseWriter,
 	liveStreamFlusher http.Flusher,
 	taskID string,
+	lastSentID string,
 	liveUpdates <-chan *queue.TaskUpdateToBrowser,
 ) {
 	// Keep idle connections alive with a 15-second SSE heartbeat comment
 	keepAliveTicker := time.NewTicker(15 * time.Second)
 	defer keepAliveTicker.Stop()
 
+	// Forward decoded updates, send 15s keep-alive heartbeats, or exit on client disconnect
 	for {
 		select {
 		case <-ctx.Done():
@@ -103,11 +121,12 @@ func streamLiveUpdates(
 			if !channelOpen {
 				return
 			}
-			if taskUpdate != nil {
-				sendUpdateToBrowser(w, liveStreamFlusher, *taskUpdate)
-				if taskUpdate.Type == "done" {
-					return
-				}
+			if taskUpdate == nil || shouldSkipDuplicateUpdate(taskUpdate, lastSentID) {
+				continue
+			}
+			sendUpdateToBrowser(w, liveStreamFlusher, *taskUpdate)
+			if taskUpdate.Type == "done" {
+				return
 			}
 
 		case <-keepAliveTicker.C:
@@ -115,6 +134,15 @@ func streamLiveUpdates(
 			liveStreamFlusher.Flush()
 		}
 	}
+}
+
+// shouldSkipDuplicateUpdate filters out Pub/Sub updates already sent during Stream replay.
+// Edge case: an update published between Subscribe and XRange arrives in both places.
+func shouldSkipDuplicateUpdate(taskUpdate *queue.TaskUpdateToBrowser, lastSentID string) bool {
+	if lastSentID == "" || taskUpdate.LastUpdateID == "" {
+		return false
+	}
+	return isStreamIDAtOrBefore(taskUpdate.LastUpdateID, lastSentID)
 }
 
 // readTaskUpdatesFromRedis reads raw JSON messages from Redis Pub/Sub and forwards decoded updates.
@@ -128,15 +156,20 @@ func readTaskUpdatesFromRedis(ctx context.Context, subscription *redis.PubSub) <
 	redisMessages := subscription.Channel()
 	go func() {
 		defer close(liveUpdates)
+
+		// Continuously read raw Redis Pub/Sub messages, unmarshal JSON, and push to liveUpdates until closed
 		for {
 			select {
 			case <-ctx.Done():
 				return
+
 			case redisMessage, channelOpen := <-redisMessages:
 				if !channelOpen {
 					return
 				}
+				
 				var decodedUpdate queue.TaskUpdateToBrowser
+
 				if err := json.Unmarshal([]byte(redisMessage.Payload), &decodedUpdate); err == nil {
 					select {
 					case liveUpdates <- &decodedUpdate:
@@ -161,6 +194,33 @@ func sendUpdateToBrowser(w http.ResponseWriter, liveStreamFlusher http.Flusher, 
 	if taskUpdate.LastUpdateID != "" {
 		_, _ = fmt.Fprintf(w, "id: %s\n", taskUpdate.LastUpdateID)
 	}
+
 	_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", taskUpdate.Type, updateJSON)
 	liveStreamFlusher.Flush()
+}
+
+// isStreamIDAtOrBefore compares two Redis Stream IDs ("<ms>-<seq>") numerically.
+func isStreamIDAtOrBefore(id string, cutoff string) bool {
+	msA, seqA, okA := parseRedisStreamID(id)
+	msB, seqB, okB := parseRedisStreamID(cutoff)
+	if !okA || !okB {
+		return id <= cutoff
+	}
+	if msA != msB {
+		return msA < msB
+	}
+	return seqA <= seqB
+}
+
+func parseRedisStreamID(id string) (int64, int64, bool) {
+	msStr, seqStr, found := strings.Cut(id, "-")
+	if !found {
+		return 0, 0, false
+	}
+	ms, errMs := strconv.ParseInt(msStr, 10, 64)
+	seq, errSeq := strconv.ParseInt(seqStr, 10, 64)
+	if errMs != nil || errSeq != nil {
+		return 0, 0, false
+	}
+	return ms, seq, true
 }
