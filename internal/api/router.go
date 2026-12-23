@@ -15,7 +15,7 @@ func NewRouter(s *Server) http.Handler {
 	mux.HandleFunc("POST /tasks/{id}/approve", s.ApproveTask)
 
 	// Live event streaming endpoint
-	mux.HandleFunc("GET /tasks/{id}/events", s.PushLiveTaskUpdates)
+	mux.HandleFunc("GET /tasks/{id}/events", s.PushLiveTaskUpdatesToBrowser)
 
 	// Health check endpoint
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
