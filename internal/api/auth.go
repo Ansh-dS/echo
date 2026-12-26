@@ -20,7 +20,7 @@ type clerkContextKey string
 
 const clerkUserIDContextKey clerkContextKey = "clerk_user_id"
 
-// ClerkUserIDFromContext returns the verified Clerk user ID attached by ClerkAuthMiddleware.
+// ClerkUserIDFromContext returns the verified Clerk user ID attached by ClerkAuthClient.
 func ClerkUserIDFromContext(ctx context.Context) string {
 	userID, _ := ctx.Value(clerkUserIDContextKey).(string)
 	return userID
@@ -28,13 +28,12 @@ func ClerkUserIDFromContext(ctx context.Context) string {
 
 // ClerkAuthConfig configures local RS256 verification of Clerk JWTs via JWKS.
 type ClerkAuthConfig struct {
-	JWKSURL          string
-	Issuer           string
-	AllowDevFallback bool
+	JWKSURL string
+	Issuer  string
 }
 
-// ClerkAuthMiddleware verifies Clerk Bearer JWTs locally in memory using cached JWKS keys.
-type ClerkAuthMiddleware struct {
+// ClerkAuthClient verifies Clerk Bearer JWTs locally in memory using cached JWKS keys.
+type ClerkAuthClient struct {
 	cfg        ClerkAuthConfig
 	httpClient *http.Client
 	mu         sync.RWMutex
@@ -42,9 +41,9 @@ type ClerkAuthMiddleware struct {
 	fetchedAt  time.Time
 }
 
-// NewClerkAuthMiddleware constructs a ClerkAuthMiddleware.
-func NewClerkAuthMiddleware(cfg ClerkAuthConfig) *ClerkAuthMiddleware {
-	return &ClerkAuthMiddleware{
+// NewClerkAuthClient constructs a ClerkAuthClient.
+func NewClerkAuthClient(cfg ClerkAuthConfig) *ClerkAuthClient {
+	return &ClerkAuthClient{
 		cfg:        cfg,
 		httpClient: &http.Client{Timeout: 5 * time.Second},
 		keysByKID:  make(map[string]*rsa.PublicKey),
@@ -52,18 +51,8 @@ func NewClerkAuthMiddleware(cfg ClerkAuthConfig) *ClerkAuthMiddleware {
 }
 
 // Authenticate verifies the Bearer JWT and stores the verified clerk_user_id in r.Context().
-func (m *ClerkAuthMiddleware) Authenticate(next http.Handler) http.Handler {
+func (m *ClerkAuthClient) Authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if m.cfg.JWKSURL == "" && m.cfg.AllowDevFallback {
-			userID := strings.TrimSpace(r.Header.Get("X-User-ID"))
-			if userID == "" {
-				userID = "default"
-			}
-			ctx := context.WithValue(r.Context(), clerkUserIDContextKey, userID)
-			next.ServeHTTP(w, r.WithContext(ctx))
-			return
-		}
-
 		rawToken := extractBearerToken(r)
 		if rawToken == "" {
 			writeJSONError(w, http.StatusUnauthorized, "missing bearer token")
@@ -101,7 +90,7 @@ type jwtClaims struct {
 	Nbf int64  `json:"nbf"`
 }
 
-func (m *ClerkAuthMiddleware) verifyJWT(ctx context.Context, rawToken string) (string, error) {
+func (m *ClerkAuthClient) verifyJWT(ctx context.Context, rawToken string) (string, error) {
 	parts := strings.Split(rawToken, ".")
 	if len(parts) != 3 {
 		return "", errors.New("malformed jwt")
@@ -149,7 +138,7 @@ func (m *ClerkAuthMiddleware) verifyJWT(ctx context.Context, rawToken string) (s
 	return claims.Sub, nil
 }
 
-func (m *ClerkAuthMiddleware) getPublicKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+func (m *ClerkAuthClient) getPublicKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
 	m.mu.RLock()
 	key, found := m.keysByKID[kid]
 	fresh := time.Since(m.fetchedAt) < 5*time.Minute
@@ -171,7 +160,7 @@ func (m *ClerkAuthMiddleware) getPublicKey(ctx context.Context, kid string) (*rs
 	return key, nil
 }
 
-func (m *ClerkAuthMiddleware) refreshJWKS(ctx context.Context) error {
+func (m *ClerkAuthClient) refreshJWKS(ctx context.Context) error {
 	if m.cfg.JWKSURL == "" {
 		return errors.New("CLERK_JWKS_URL not configured")
 	}
