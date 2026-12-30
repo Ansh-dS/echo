@@ -59,11 +59,11 @@ func main() {
 	}
 }
 
-// Start main server which rotues to other endpoints and also starts third party services like redis, queue etc. 
+// Start main server which rotues to other endpoints and also starts third party services like redis, queue etc.
 func run() error {
 	cfg := loadConfig()
 
-	// Just watching any intrupt in operating sysytem like ctrl + C. 
+	// Just watching any intrupt in operating sysytem like ctrl + C.
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
@@ -78,6 +78,7 @@ func run() error {
 
 	// 2. Initialize Stores and Queues
 	tasksTableClient := store.NewTasksTableClient(dbPool)
+	githubDBClient := store.NewGitHubAppTableClient(dbPool)
 
 	queueCfg := queue.Config{
 		RedisAddr: cfg.RedisAddr,
@@ -93,7 +94,23 @@ func run() error {
 	go pendingTaskForwarder.Run(ctx)
 
 	// 3. Initialize HTTP API Server and Router
-	apiServer := api.NewServer(tasksTableClient, taskQueue)
+	clerkJWTVerifier := api.NewClerkAuthClient(api.ClerkAuthConfig{
+		JWKSURL: os.Getenv("CLERK_JWKS_URL"),
+		Issuer:  os.Getenv("CLERK_ISSUER"),
+	})
+	githubAppSettings := api.GitHubAppConfig{
+		AppName:       os.Getenv("GITHUB_APP_SLUG"),
+		WebhookSecret: os.Getenv("GITHUB_WEBHOOK_SECRET"),
+		StateSecret:   os.Getenv("GITHUB_STATE_SECRET"),
+	}
+	apiServer := api.NewServer(api.ServerDeps{
+		TaskStore:  tasksTableClient,
+		Queue:      taskQueue,
+		GitHubDB:   githubDBClient,
+		GitHubCfg:  githubAppSettings,
+		AuthClient: clerkJWTVerifier,
+	})
+	
 	router := api.NewRouter(apiServer)
 
 	server := &http.Server{

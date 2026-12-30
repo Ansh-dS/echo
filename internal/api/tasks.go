@@ -19,14 +19,29 @@ const defaultMaxActivePerUser = 10
 type Server struct {
 	taskStore        *store.TasksTableClient
 	queue            *queue.RedisTaskClient
+	githubStore      store.GitHubDBSendRequest
+	githubCfg        GitHubAppConfig
+	authMiddleware   *ClerkAuthClient
 	maxActivePerUser int
 }
 
-// NewServer constructs an API Server with its database and queue dependencies.
-func NewServer(taskStore *store.TasksTableClient, queue *queue.RedisTaskClient) *Server {
+// ServerDeps groups the dependencies required to construct an API Server.
+type ServerDeps struct {
+	TaskStore  *store.TasksTableClient
+	Queue      *queue.RedisTaskClient
+	GitHubDB   store.GitHubDBSendRequest
+	GitHubCfg  GitHubAppConfig
+	AuthClient *ClerkAuthClient
+}
+
+// NewServer constructs an API Server with all required dependencies.
+func NewServer(deps ServerDeps) *Server {
 	return &Server{
-		taskStore:        taskStore,
-		queue:            queue,
+		taskStore:        deps.TaskStore,
+		queue:            deps.Queue,
+		githubStore:      deps.GitHubDB,
+		githubCfg:        deps.GitHubCfg,
+		authMiddleware:   deps.AuthClient,
 		maxActivePerUser: defaultMaxActivePerUser,
 	}
 }
@@ -34,11 +49,10 @@ func NewServer(taskStore *store.TasksTableClient, queue *queue.RedisTaskClient) 
 // createTaskRequest represents the JSON request payload to create a task.
 type createTaskRequest struct {
 	UserID       string `json:"user_id,omitempty"`
+	GitHubRepoID int64  `json:"github_repo_id,omitempty"`
 	QueueName    string `json:"queue_name,omitempty"`
 	Instructions string `json:"instructions"`
 }
-
-
 
 // CreateTask handles POST /task:
 func (s *Server) CreateTask(w http.ResponseWriter, r *http.Request) {
@@ -51,13 +65,26 @@ func (s *Server) CreateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. Resolve userID from body, X-User-ID header, or default
-	userID := strings.TrimSpace(req.UserID)
+	// 2. Read verified Clerk userID from auth middleware context
+	userID := ClerkUserIDFromContext(ctx)
 	if userID == "" {
-		userID = strings.TrimSpace(r.Header.Get("X-User-ID"))
-	}
-	if userID == "" {
+		if s.authMiddleware != nil {
+			writeJSONError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
 		userID = "default"
+	}
+
+	// 2b. Verify repo ownership when a GitHub repository is targeted
+	if req.GitHubRepoID > 0 && s.githubStore != nil {
+		if _, err := s.githubStore.VerifyUserRepoAccess(ctx, userID, req.GitHubRepoID); err != nil {
+			if errors.Is(err, store.ErrRepoAccessDenied) {
+				writeJSONError(w, http.StatusForbidden, "repository access denied or disconnected")
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, "failed to verify repository access")
+			return
+		}
 	}
 
 	// 3. Persist task and pending queue entry atomically (enforcing user limit)
